@@ -7,6 +7,7 @@
 #include "limine.h"
 #include "font.h"
 #include "cjk_font.h"
+#include "pinyin_map.h"
 
 /* ---- Limine requests (must live in .limine_requests, kept by linker) ---- */
 
@@ -59,6 +60,7 @@ static volatile uint64_t limine_requests_end_marker[] = LIMINE_REQUESTS_END_MARK
 #define SCAN_BACKSPACE 0x0e
 #define SCAN_TAB       0x0f
 #define SCAN_ENTER     0x1c
+#define SCAN_SPACE     0x39
 #define SCAN_LSHIFT    0x2a
 #define SCAN_RSHIFT    0x36
 #define SCAN_CAPS      0x3a
@@ -82,6 +84,17 @@ static int    g_shift;
 static int    g_caps;
 static int    g_ext;      /* next make-code follows an E0 extended prefix */
 
+/* ---- mini pinyin IME state ---- */
+#define IME_MAX_CAND 8
+#define IME_PY_LEN   32
+
+static int    g_ime_on;                 /* 1 = pinyin candidate mode */
+static char   g_pinyin[IME_PY_LEN];     /* pinyin letters being typed */
+static size_t g_py_len;
+static char   g_cands[IME_MAX_CAND][4]; /* candidate hanzi (UTF-8) */
+static size_t g_cand_n;
+static size_t g_cand_row;                /* screen row the candidate bar sits on */
+
 static uint64_t g_tsc_freq = 0;   /* TSC ticks per second, 0 if unavailable */
 
 static inline uint64_t rdtsc(void) {
@@ -95,6 +108,19 @@ static inline uint64_t rdtsc(void) {
 static void hcf(void) { for (;;) { __asm__ volatile ("hlt"); } }
 
 static size_t xstrlen(const char *s) { size_t n = 0; while (s[n]) n++; return n; }
+
+static int xstrcmp(const char *a, const char *b) {
+    while (*a && *b && *a == *b) { a++; b++; }
+    return (int)(unsigned char)*a - (int)(unsigned char)*b;
+}
+
+static int xstrncmp(const char *a, const char *b, size_t n) {
+    for (size_t i = 0; i < n; i++) {
+        if (a[i] != b[i]) return (int)(unsigned char)a[i] - (int)(unsigned char)b[i];
+        if (!a[i]) return 0;
+    }
+    return 0;
+}
 
 /* Number of UTF-8 bytes that make up the code point starting at b[0].
  * Returns 1 for an ASCII lead byte; 0 if the lead byte is invalid. */
@@ -396,13 +422,13 @@ static char scan_to_ascii(uint8_t code, int shift) {
         0,  0, '1','2','3','4','5','6','7','8','9','0','-','=', 0, 0,
         'q','w','e','r','t','y','u','i','o','p','[',']','\\', 0,
         'a','s','d','f','g','h','j','k','l',';','\'','`',
-        0, 'z','x','c','v','b','n','m',',','.','/'
+        0, '\\','z','x','c','v','b','n','m',',','.','/'
     };
     static const char upper[] = {
         0,  0, '!','@','#','$','%','^','&','*','(',')','_','+', 0, 0,
         'Q','W','E','R','T','Y','U','I','O','P','{','}','|', 0,
         'A','S','D','F','G','H','J','K','L',':','"','~',
-        0, 'Z','X','C','V','B','N','M','<','>','?'
+        0, '|','Z','X','C','V','B','N','M','<','>','?'
     };
     if (code >= sizeof(lower)) return 0;
     return shift ? upper[code] : lower[code];
@@ -469,6 +495,99 @@ static void line_del_at_cursor(void) {
     g_line[g_len] = 0;
 }
 
+/* Insert a UTF-8 byte sequence into the line at the cursor. */
+static void line_insert_utf8(const char *s, size_t n) {
+    if (g_len + n > MAX_LINE - 1) return;
+    for (size_t i = 0; i < n; i++) {
+        for (size_t j = g_len; j > g_cursor; j--) g_line[j] = g_line[j - 1];
+        g_line[g_cursor] = s[i];
+        g_len++;
+        g_cursor++;
+    }
+}
+
+static void ime_reset(void) {
+    g_py_len = 0;
+    g_pinyin[0] = 0;
+    g_cand_n = 0;
+}
+
+/* Collect up to IME_MAX_CAND hanzi whose pinyin matches the buffer.
+ * Exact pinyin wins; a prefix match fills any leftover slots. */
+static void refresh_candidates(void) {
+    g_cand_n = 0;
+    if (g_py_len == 0) return;
+
+    /* exact pinyin match first */
+    for (size_t i = 0; i < PINYIN_ENTRY_COUNT && g_cand_n < IME_MAX_CAND; i++) {
+        const char *py = pinyin_table[i].pinyin;
+        if (xstrlen(py) == g_py_len && xstrcmp(py, g_pinyin) == 0) {
+            const char *hz = pinyin_table[i].hanzi;
+            size_t n = xstrlen(hz); if (n > 3) n = 3;
+            size_t k;
+            for (k = 0; k < g_cand_n; k++) if (xstrcmp(g_cands[k], hz) == 0) break;
+            if (k == g_cand_n) {
+                for (size_t b = 0; b < n; b++) g_cands[g_cand_n][b] = hz[b];
+                g_cands[g_cand_n][n] = 0;
+                g_cand_n++;
+            }
+        }
+    }
+    /* prefix match fills the rest */
+    for (size_t i = 0; i < PINYIN_ENTRY_COUNT && g_cand_n < IME_MAX_CAND; i++) {
+        const char *py = pinyin_table[i].pinyin;
+        if (xstrncmp(py, g_pinyin, g_py_len) == 0) {
+            const char *hz = pinyin_table[i].hanzi;
+            size_t k;
+            for (k = 0; k < g_cand_n; k++) if (xstrcmp(g_cands[k], hz) == 0) break;
+            if (k == g_cand_n) {
+                size_t n = xstrlen(hz); if (n > 3) n = 3;
+                for (size_t b = 0; b < n; b++) g_cands[g_cand_n][b] = hz[b];
+                g_cands[g_cand_n][n] = 0;
+                g_cand_n++;
+            }
+        }
+    }
+}
+
+/* Erase the whole candidate bar row, pixel-clean so CJK glyphs (16 px wide)
+ * leave no right-half residue. */
+static void erase_cand_row(void) {
+    if (g_cand_row >= g_rows) return;
+    volatile uint32_t *base = g_fb->address;
+    size_t pitch = g_fb->pitch / 4;
+    size_t y0 = g_cand_row * STRIDE_Y;
+    for (size_t y = 0; y < STRIDE_Y; y++) {
+        size_t py = y0 + y;
+        if (py >= g_fb->height) break;
+        for (size_t x = 0; x < g_fb->width; x++) base[py * pitch + x] = 0;
+    }
+}
+
+/* Draw the candidate bar under the input row: 拼音  1.你 2.好 ... */
+static void draw_candidates(void) {
+    erase_cand_row();
+    if (!g_ime_on || g_cand_row >= g_rows) return;
+    size_t col = 0;
+    for (size_t i = 0; i < g_py_len; i++) {
+        draw_char_at(g_fb, g_pinyin[i], col, g_cand_row, 0x0088CCFFu);
+        col++;
+    }
+    for (size_t i = 0; i < g_cand_n; i++) {
+        col++;  /* gap between candidates */
+        draw_char_at(g_fb, (char)('1' + (int)i), col, g_cand_row, 0x00CCCCCCu); col++;
+        draw_char_at(g_fb, '.', col, g_cand_row, 0x00CCCCCCu); col++;
+        col += draw_codepoint_at(g_cands[i], xstrlen(g_cands[i]), col, g_cand_row, 0x00FFFFFFu);
+    }
+}
+
+/* Pick candidate idx, insert its hanzi, then clear the pinyin buffer. */
+static void ime_pick(size_t idx) {
+    if (idx >= g_cand_n) return;
+    line_insert_utf8(g_cands[idx], xstrlen(g_cands[idx]));
+    ime_reset();
+}
+
 /* Command placeholder: echo the submitted line. Real dispatch hooks go here. */
 static void run_command(void) {
     g_line[g_len] = 0;
@@ -481,15 +600,21 @@ static void run_command(void) {
     print_line(echo, 0x00AAAAAAu);
 
     if (g_len == 0) {
-        print_line("(empty)", 0x00888888u);
+        print_line("（空命令）", 0x00888888u);
     } else {
-        print_line("HMOS: command received.", 0x00FFFFFFu);
+        print_line("HMOS：已收到命令。", 0x00FFFFFFu);
     }
 
     /* reset buffer for the next entry */
     g_len = 0;
     g_cursor = 0;
     g_line[0] = 0;
+    ime_reset();
+
+    /* The echo and reply already occupy the current rows; park the next input
+     * prompt on a fresh row so redrawing the empty input line cannot erase the
+     * reply just printed. */
+    if (g_cur_row + 1 < g_rows) g_cur_row++;
 }
 
 /* Drain one scancode from the data port and update the line. */
@@ -519,14 +644,43 @@ static void kbd_poll(int cursor_on) {
             case SCAN_CAPS:
                 g_caps = !g_caps;
                 break;
+            case SCAN_TAB:
+                /* Toggle pinyin IME / direct ASCII input. */
+                g_ime_on = !g_ime_on;
+                ime_reset();
+                g_cand_row = g_cur_row + 1;
+                redraw_input_row();
+                draw_candidates();
+                break;
+            case SCAN_ESC:
+                if (g_ime_on) { ime_reset(); draw_candidates(); }
+                break;
+            case SCAN_SPACE:
+                if (g_ime_on) {
+                    ime_pick(0);
+                    refresh_input(cursor_on);
+                    draw_candidates();
+                }
+                break;
             case SCAN_ENTER:
+                /* Clear any pending candidate bar before the committed output,
+                 * so it never erases the echo/reply lines drawn afterwards. */
+                erase_cand_row();
+                ime_reset();
                 redraw_input_row();
                 run_command();
                 refresh_input(1);
                 break;
             case SCAN_BACKSPACE:
-                line_backspace();
-                refresh_input(cursor_on);
+                if (g_ime_on && g_py_len > 0) {
+                    g_py_len--;
+                    g_pinyin[g_py_len] = 0;
+                    refresh_candidates();
+                    draw_candidates();
+                } else {
+                    line_backspace();
+                    refresh_input(cursor_on);
+                }
                 break;
             case SCAN_LEFT:
                 if (g_ext && g_cursor > 0) { g_cursor = prev_seq_start(); refresh_input(cursor_on); }
@@ -537,13 +691,31 @@ static void kbd_poll(int cursor_on) {
             case SCAN_DEL:
                 if (g_ext) { line_del_at_cursor(); refresh_input(cursor_on); }
                 break;
-            case SCAN_TAB:
-            case SCAN_ESC:
-                break;
             default: {
                 int eff_shift = g_shift ^ g_caps;
                 char c = scan_to_ascii(make, eff_shift);
-                if (c) { line_insert(c); refresh_input(cursor_on); }
+                if (!c) break;
+                if (g_ime_on) {
+                    if (c >= 'a' && c <= 'z') {
+                        if (g_py_len < IME_PY_LEN - 1) {
+                            g_pinyin[g_py_len++] = c;
+                            g_pinyin[g_py_len] = 0;
+                            refresh_candidates();
+                            draw_candidates();
+                        }
+                    } else if (c >= '1' && c <= '8') {
+                        ime_pick((size_t)(c - '1'));
+                        refresh_input(cursor_on);
+                        draw_candidates();
+                    } else if (c == ' ') {
+                        ime_pick(0);
+                        refresh_input(cursor_on);
+                        draw_candidates();
+                    }
+                } else {
+                    line_insert(c);
+                    refresh_input(cursor_on);
+                }
                 break;
             }
         }
@@ -571,7 +743,10 @@ void kmain(void) {
 
     g_len = 0; g_cursor = 0; g_line[0] = 0;
     g_shift = 0; g_caps = 0; g_ext = 0;
+    g_ime_on = 0;
+    ime_reset();
     g_cur_row = 2;
+    g_cand_row = g_cur_row + 1;
 
     if (tsc_frequency_request.response) {
         g_tsc_freq = tsc_frequency_request.response->frequency;
@@ -581,8 +756,8 @@ void kmain(void) {
     kbd_flush();
 
     /* welcome banner on row 0, Chinese sample on row 1, prompt on row 2 */
-    draw_line_at("HMOS shell. Type and press Enter.",
-                 xstrlen("HMOS shell. Type and press Enter."),
+    draw_line_at("HMOS 命令行：输入文字后回车，按 Tab 切换中文。",
+                 xstrlen("HMOS 命令行：输入文字后回车，按 Tab 切换中文。"),
                  0, 0x0088CCFFu, 0);
     draw_line_at("你好，中文操作系统",
                  xstrlen("你好，中文操作系统"),

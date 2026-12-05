@@ -14,6 +14,8 @@
 | `uefi_main.c` | 自包含 UEFI 应用（被 Limine 链载的备用 EFI 入口） |
 | `diag_main.c` | 诊断 EFI：转储安全引导相关 UEFI 变量（未接入正式构建流程） |
 | `limine.h` / `font.h` | Limine 协议头、内置 8×16 字体 |
+| `cjk_font.h` | 内置 16×16 中文字库（144 字，由生成脚本产出，随源码入库） |
+| `tools\gen_cjk_font.py` | Pillow 从系统黑体取模生成 `cjk_font.h` 的脚本 |
 | `linker.lds` | 内核 ELF64 链接脚本 |
 | `limine.conf` | Limine 引导菜单配置 |
 | `build_hmos.bat` | 一键构建双启动 ISO（汇编 / 编译 / 暂存 / 签名 / xorriso 打包） |
@@ -35,6 +37,7 @@
 | osslsigncode | 2.16 (windows-amd64) | `tools\osslsigncode\osslsigncode-2.16-windows-amd64\osslsigncode.exe` |
 | OVMF/EDK2 固件（普通 + 安全引导 code/vars） | 本机实测版本 | `tools\ovmf\edk2-ovmf-bins\` |
 | 本地 Python 包（pyfatfs / fs / six / appdirs / setuptools） | 见 `tools\pylib` | 由 `PYTHONPATH=tools\pylib` 引入 |
+| Pillow（仅构建期，生成字库用，`.gitignore` 排除） | 13.0.0 | `tools\pylib\PIL`，按需 `pip install --target tools\pylib Pillow` |
 
 系统级工具（不在 `tools\`，需单独安装；默认按常见安装路径查找，也可用环境变量覆盖）：
 
@@ -82,13 +85,30 @@ build_hmos.bat
 .\qemu_test\run_cursor_test.ps1
 ```
 
-### 内核 Shell（ASCII 输入）
+### 内核 Shell（UTF-8 行模型 + 中文渲染）
 
 `kernel.c` 在帧缓冲上实现了一个最简命令行：PS/2 端口 0x60 轮询扫描码，行缓冲 + 光标定位，
 支持可打印字符插入、退格、左右方向键、Del、回车提交；方向键 / Del 走 E0 扩展扫描码前缀。
 回车后回显命令行并输出占位回复，命令派发钩子留在 `run_command()`。光标为纯色块 + 反色字形，
 每次重绘整格先擦干净，不做跨帧叠加，因此不会在字符格上留残影；闪烁节拍基于 Limine TSC
-频率请求，按真实 500ms 翻转。当前仅 ASCII，中文渲染留待后续。
+频率请求，按真实 500ms 翻转。
+
+行模型按 **UTF-8 码点**而非单字节组织：`utf8_decode` 解出码点与续接长度，退格 / 删除 /
+左右方向键都在码点边界上移动，不会拆碎中文；宽度统计 CJK 占两列、ASCII 占一列，光标列位与
+块宽随当前码点自适应。绘制层把 ASCII 8×16 位图与内置 **16×16 中文字库**（`cjk_font.h`，
+144 个常用汉字 + 全角标点）分开处理，字库未收录的码点画跨两列空心方框兜底。
+
+> 当前范围：**只做中文渲染展示**（预置行与回显文字走 UTF-8 绘制路径）；PS/2 键盘只发扫描码，
+> 尚未实现拼音输入法 / 候选栏 / 选字上屏。
+
+字库由 `tools\gen_cjk_font.py` 用 Pillow 从系统黑体（`C:\Windows\Fonts\simhei.ttf`）渲染
+16×16 位图后取模生成；Pillow 仅为构建期依赖、不入库，重建字库：
+
+```powershell
+$env:PYTHONPATH = "$pwd\tools\pylib"
+pip install --target tools\pylib Pillow
+python tools\gen_cjk_font.py
+```
 
 ### 安全引导要点
 

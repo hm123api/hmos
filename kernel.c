@@ -1,13 +1,12 @@
 /* HMOS Limine-protocol x86_64 kernel (shared BIOS + UEFI Limine chainload).
- * Higher-half, freestanding C. Draws 8x16 text directly to the framebuffer.
- *
- * Step 2: PS/2 keyboard polling, line buffer, cursor echo and a command
- * placeholder. ASCII only; CJK rendering is a later step.
+ * Higher-half, freestanding C. Draws 8x16 ASCII and 16x16 CJK to the
+ * framebuffer. UTF-8 aware line model; no pinyin input yet.
  */
 #include <stdint.h>
 #include <stddef.h>
 #include "limine.h"
 #include "font.h"
+#include "cjk_font.h"
 
 /* ---- Limine requests (must live in .limine_requests, kept by linker) ---- */
 
@@ -38,7 +37,9 @@ static volatile uint64_t limine_requests_start_marker[] = LIMINE_REQUESTS_START_
 __attribute__((used, section(".limine_requests_end")))
 static volatile uint64_t limine_requests_end_marker[] = LIMINE_REQUESTS_END_MARKER;
 
-/* ---- screen geometry ---- */
+/* ---- screen geometry ----
+ * ASCII glyphs are 8x16; CJK glyphs are 16x16 and occupy two ASCII columns.
+ * An ASCII column cell is 8 px wide; CJK spans two such cells. */
 
 #define CELL_W   FONT_W
 #define CELL_H   FONT_H
@@ -47,7 +48,7 @@ static volatile uint64_t limine_requests_end_marker[] = LIMINE_REQUESTS_END_MARK
 #define STRIDE_X (CELL_W + CELL_XSP)
 #define STRIDE_Y (CELL_H + CELL_YSP)
 
-#define MAX_LINE 128
+#define MAX_LINE 256   /* UTF-8 byte capacity of the input line */
 
 /* ---- PS/2 keyboard scan codes ---- */
 
@@ -95,6 +96,61 @@ static void hcf(void) { for (;;) { __asm__ volatile ("hlt"); } }
 
 static size_t xstrlen(const char *s) { size_t n = 0; while (s[n]) n++; return n; }
 
+/* Number of UTF-8 bytes that make up the code point starting at b[0].
+ * Returns 1 for an ASCII lead byte; 0 if the lead byte is invalid. */
+static int utf8_seq_len(uint8_t b) {
+    if (b < 0x80) return 1;
+    if ((b & 0xE0) == 0xC0) return 2;
+    if ((b & 0xF0) == 0xE0) return 3;
+    if ((b & 0xF8) == 0xF0) return 4;
+    return 0;
+}
+
+/* Decode one UTF-8 code point from buf[0..max], write its byte length to
+ * *seq, return the code point (0 on malformed input). */
+static uint32_t utf8_decode(const char *buf, size_t max, int *seq) {
+    if (max == 0) { *seq = 0; return 0; }
+    uint8_t b0 = (uint8_t)buf[0];
+    int n = utf8_seq_len(b0);
+    if (n == 0 || (size_t)n > max) { *seq = 1; return 0; }
+    uint32_t cp;
+    if (n == 1) { cp = b0; }
+    else if (n == 2) { cp = (b0 & 0x1F) << 6 | ((uint8_t)buf[1] & 0x3F); }
+    else if (n == 3) { cp = (b0 & 0x0F) << 12 | ((uint8_t)buf[1] & 0x3F) << 6 | ((uint8_t)buf[2] & 0x3F); }
+    else { cp = (b0 & 0x07) << 18 | ((uint8_t)buf[1] & 0x3F) << 12 | ((uint8_t)buf[2] & 0x3F) << 6 | ((uint8_t)buf[3] & 0x3F); }
+    *seq = n;
+    return cp;
+}
+
+/* Look up a CJK glyph for the UTF-8 sequence at buf[0..len-1]. Returns the
+ * glyph pointer, or NULL if it is not bundled. */
+static const struct cjk_glyph *cjk_lookup(const char *buf, size_t len) {
+    for (size_t i = 0; i < CJK_GLYPH_COUNT; i++) {
+        const struct cjk_glyph *g = &cjk_glyphs[i];
+        if ((size_t)g->utf8_len == len) {
+            size_t k;
+            for (k = 0; k < len; k++) {
+                if (g->utf8[k] != (uint8_t)buf[k]) break;
+            }
+            if (k == len) return g;
+        }
+    }
+    return 0;
+}
+
+/* Number of ASCII columns occupied by the code points in buf[0..len-1]. */
+static size_t line_width(const char *buf, size_t len) {
+    size_t cols = 0, i = 0;
+    while (i < len) {
+        int seq;
+        uint32_t cp = utf8_decode(buf + i, len - i, &seq);
+        if (seq <= 0) seq = 1;
+        cols += (cp < 0x80) ? 1 : 2;
+        i += (size_t)seq;
+    }
+    return cols;
+}
+
 static inline uint8_t inb(uint16_t port) {
     uint8_t v;
     __asm__ volatile ("inb %1, %0" : "=a"(v) : "Nd"(port));
@@ -130,11 +186,68 @@ static void draw_char_at(struct limine_framebuffer *fb, char c, size_t col, size
     put_glyph(fb, font8x16[idx], col * STRIDE_X, row * STRIDE_Y, fg);
 }
 
-/* Render one logical line (no null terminator required) at a screen row.
- * `start_col` is the screen column the first character occupies. */
+static void put_cjk(struct limine_framebuffer *fb, const uint8_t *bitmap,
+                    size_t x, size_t y, uint32_t fg) {
+    volatile uint32_t *base = fb->address;
+    for (size_t row = 0; row < CJK_GLYPH_H; row++) {
+        uint16_t bits = ((uint16_t)bitmap[row * 2] << 8) | bitmap[row * 2 + 1];
+        for (size_t col = 0; col < CJK_GLYPH_W; col++) {
+            if (bits & (0x8000 >> col)) {
+                size_t px = x + col;
+                size_t py = y + row;
+                if (px < fb->width && py < fb->height) {
+                    base[py * (fb->pitch / 4) + px] = fg;
+                }
+            }
+        }
+    }
+}
+
+/* Draw one UTF-8 code point at screen column `col` (ASCII-column units).
+ * Returns the number of ASCII columns the glyph occupies (1 ASCII, 2 CJK). */
+static size_t draw_codepoint_at(const char *buf, size_t len, size_t col,
+                               size_t row, uint32_t fg) {
+    int seq;
+    uint32_t cp = utf8_decode(buf, len, &seq);
+    if (seq == 0) seq = 1;
+
+    if (cp < 0x80) {
+        draw_char_at(g_fb, (char)cp, col, row, fg);
+        return 1;
+    }
+
+    const struct cjk_glyph *g = cjk_lookup(buf, (size_t)seq);
+    size_t px0 = col * STRIDE_X;
+    size_t py0 = row * STRIDE_Y;
+    if (g) {
+        put_cjk(g_fb, g->bitmap, px0, py0, fg);
+    } else {
+        /* missing glyph: hollow box spanning two columns */
+        volatile uint32_t *base = g_fb->address;
+        for (size_t r = 0; r < CJK_GLYPH_H; r++) {
+            for (size_t c = 0; c < CJK_GLYPH_W; c++) {
+                if (r == 0 || r == CJK_GLYPH_H - 1 || c == 0 || c == CJK_GLYPH_W - 1) {
+                    size_t px = px0 + c, py = py0 + r;
+                    if (px < g_fb->width && py < g_fb->height)
+                        base[py * (g_fb->pitch / 4) + px] = fg;
+                }
+            }
+        }
+    }
+    return 2;
+}
+
+/* Render one UTF-8 line (no null terminator required) at a screen row.
+ * `start_col` is the ASCII-column unit the first glyph occupies. */
 static void draw_line_at(const char *buf, size_t len, size_t row, uint32_t fg, size_t start_col) {
-    for (size_t i = 0; i < len; i++) {
-        draw_char_at(g_fb, buf[i], start_col + i, row, fg);
+    size_t col = start_col;
+    size_t i = 0;
+    while (i < len) {
+        int seq;
+        utf8_decode(buf + i, len - i, &seq);
+        if (seq <= 0) seq = 1;
+        col += draw_codepoint_at(buf + i, len - i, col, row, fg);
+        i += (size_t)seq;
     }
 }
 
@@ -171,21 +284,30 @@ static void redraw_input_row(void) {
 /* Solid block cursor at the insertion cell. On: fill the cell with an
  * inverted background and draw the glyph in the opposite color; off: leave
  * the plain glyph. No cross-frame XOR, so the old cursor cell never leaves
- * residue on a character. */
+ * residue on a character. CJK cells are two ASCII columns wide. */
 static void draw_cursor(int on) {
     if (!g_fb) return;
-    size_t col = g_cursor + 2;  /* after "> " */
+
+    /* columns taken by the text already typed before the cursor */
+    size_t prefix_cols = line_width(g_line, g_cursor);
+    size_t col = prefix_cols + 2;  /* after "> " */
     size_t px0 = col * STRIDE_X;
     size_t py0 = g_cur_row * STRIDE_Y;
     volatile uint32_t *base = g_fb->address;
 
     if (!on) return;
 
+    int seq = 0;
+    uint32_t cp = (g_cursor < g_len) ? utf8_decode(g_line + g_cursor, g_len - g_cursor, &seq) : 0;
+    if (seq <= 0) seq = 1;
+    int is_cjk = (cp >= 0x80);
+    size_t block_w = is_cjk ? CJK_GLYPH_W : CELL_W;
+
     /* fill block background */
     for (size_t row = 0; row < CELL_H; row++) {
         size_t py = py0 + row;
         if (py >= g_fb->height) continue;
-        for (size_t dx = 0; dx < CELL_W; dx++) {
+        for (size_t dx = 0; dx < block_w; dx++) {
             size_t px = px0 + dx;
             if (px >= g_fb->width) continue;
             base[py * (g_fb->pitch / 4) + px] = 0x00FFFFFFu;
@@ -194,16 +316,33 @@ static void draw_cursor(int on) {
 
     /* glyph on top, in dark color so it reads as inverted */
     if (g_cursor < g_len) {
-        unsigned char idx = (unsigned char)g_line[g_cursor];
-        const uint8_t *glyph = font8x16[idx];
-        for (size_t row = 0; row < FONT_H; row++) {
-            uint8_t bits = glyph[row];
-            size_t py = py0 + row;
-            if (py >= g_fb->height) continue;
-            for (size_t c = 0; c < FONT_W; c++) {
-                if (bits & (0x80 >> c)) {
-                    size_t px = px0 + c;
-                    if (px < g_fb->width) base[py * (g_fb->pitch / 4) + px] = 0x00000000u;
+        if (is_cjk) {
+            const struct cjk_glyph *g = cjk_lookup(g_line + g_cursor, (size_t)seq);
+            if (g) {
+                for (size_t row = 0; row < CJK_GLYPH_H; row++) {
+                    uint16_t bits = ((uint16_t)g->bitmap[row * 2] << 8) | g->bitmap[row * 2 + 1];
+                    size_t py = py0 + row;
+                    if (py >= g_fb->height) continue;
+                    for (size_t c = 0; c < CJK_GLYPH_W; c++) {
+                        if (bits & (0x8000 >> c)) {
+                            size_t px = px0 + c;
+                            if (px < g_fb->width) base[py * (g_fb->pitch / 4) + px] = 0x00000000u;
+                        }
+                    }
+                }
+            }
+        } else {
+            unsigned char idx = (unsigned char)cp;
+            const uint8_t *glyph = font8x16[idx];
+            for (size_t row = 0; row < FONT_H; row++) {
+                uint8_t bits = glyph[row];
+                size_t py = py0 + row;
+                if (py >= g_fb->height) continue;
+                for (size_t c = 0; c < FONT_W; c++) {
+                    if (bits & (0x80 >> c)) {
+                        size_t px = px0 + c;
+                        if (px < g_fb->width) base[py * (g_fb->pitch / 4) + px] = 0x00000000u;
+                    }
                 }
             }
         }
@@ -292,18 +431,41 @@ static void line_insert(char c) {
     g_cursor++;
 }
 
+/* Byte offset of the code point immediately before the cursor, or 0 when at
+ * the start. Used by backspace to remove a whole UTF-8 sequence. */
+static size_t prev_seq_start(void) {
+    if (g_cursor == 0) return 0;
+    size_t i = g_cursor;
+    /* walk back over continuation bytes (10xxxxxx) */
+    while (i > 0 && ((uint8_t)g_line[i - 1] & 0xC0) == 0x80) i--;
+    if (i > 0) i--;  /* lead byte */
+    return i;
+}
+
+/* Byte offset of the code point after the one under the cursor. */
+static size_t next_seq_start(void) {
+    int seq;
+    utf8_decode(g_line + g_cursor, g_len - g_cursor, &seq);
+    if (seq <= 0) seq = 1;
+    return g_cursor + (size_t)seq;
+}
+
 static void line_backspace(void) {
     if (g_cursor == 0) return;
-    g_cursor--;
-    for (size_t i = g_cursor; i < g_len - 1; i++) g_line[i] = g_line[i + 1];
-    g_len--;
+    size_t start = prev_seq_start();
+    size_t n = g_cursor - start;
+    for (size_t i = start; i < g_len - n; i++) g_line[i] = g_line[i + n];
+    g_len -= n;
+    g_cursor = start;
     g_line[g_len] = 0;
 }
 
 static void line_del_at_cursor(void) {
     if (g_cursor >= g_len) return;
-    for (size_t i = g_cursor; i < g_len - 1; i++) g_line[i] = g_line[i + 1];
-    g_len--;
+    size_t next = next_seq_start();
+    size_t n = next - g_cursor;
+    for (size_t i = g_cursor; i < g_len - n; i++) g_line[i] = g_line[i + n];
+    g_len -= n;
     g_line[g_len] = 0;
 }
 
@@ -367,10 +529,10 @@ static void kbd_poll(int cursor_on) {
                 refresh_input(cursor_on);
                 break;
             case SCAN_LEFT:
-                if (g_ext && g_cursor > 0) { g_cursor--; refresh_input(cursor_on); }
+                if (g_ext && g_cursor > 0) { g_cursor = prev_seq_start(); refresh_input(cursor_on); }
                 break;
             case SCAN_RIGHT:
-                if (g_ext && g_cursor < g_len) { g_cursor++; refresh_input(cursor_on); }
+                if (g_ext && g_cursor < g_len) { g_cursor = next_seq_start(); refresh_input(cursor_on); }
                 break;
             case SCAN_DEL:
                 if (g_ext) { line_del_at_cursor(); refresh_input(cursor_on); }
@@ -409,7 +571,7 @@ void kmain(void) {
 
     g_len = 0; g_cursor = 0; g_line[0] = 0;
     g_shift = 0; g_caps = 0; g_ext = 0;
-    g_cur_row = 1;
+    g_cur_row = 2;
 
     if (tsc_frequency_request.response) {
         g_tsc_freq = tsc_frequency_request.response->frequency;
@@ -418,10 +580,13 @@ void kmain(void) {
     __asm__ volatile ("sti");
     kbd_flush();
 
-    /* welcome banner on row 0, input prompt on row 1 */
-    draw_line_at("HMOS shell (ASCII input). Type and press Enter.",
-                 xstrlen("HMOS shell (ASCII input). Type and press Enter."),
+    /* welcome banner on row 0, Chinese sample on row 1, prompt on row 2 */
+    draw_line_at("HMOS shell. Type and press Enter.",
+                 xstrlen("HMOS shell. Type and press Enter."),
                  0, 0x0088CCFFu, 0);
+    draw_line_at("你好，中文操作系统",
+                 xstrlen("你好，中文操作系统"),
+                 1, 0x00FFFFFFu, 0);
     refresh_input(1);
 
     /* Blink every 500 ms using the TSC; fall back to a counter if the

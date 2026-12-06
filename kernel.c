@@ -1,6 +1,6 @@
 /* HMOS Limine-protocol x86_64 kernel (shared BIOS + UEFI Limine chainload).
  * Higher-half, freestanding C. Draws 8x16 ASCII and 16x16 CJK to the
- * framebuffer. UTF-8 aware line model; no pinyin input yet.
+ * framebuffer. UTF-8 codepoint line model plus a built-in mini pinyin IME.
  */
 #include <stdint.h>
 #include <stddef.h>
@@ -92,8 +92,7 @@ static int    g_ime_on;                 /* 1 = pinyin candidate mode */
 static char   g_pinyin[IME_PY_LEN];     /* pinyin letters being typed */
 static size_t g_py_len;
 static char   g_cands[IME_MAX_CAND][4]; /* candidate hanzi (UTF-8) */
-static size_t g_cand_n;
-static size_t g_cand_row;                /* screen row the candidate bar sits on */
+static size_t g_cand_n;                 /* candidates matched so far */
 
 static uint64_t g_tsc_freq = 0;   /* TSC ticks per second, 0 if unavailable */
 
@@ -148,18 +147,30 @@ static uint32_t utf8_decode(const char *buf, size_t max, int *seq) {
     return cp;
 }
 
+/* Lexicographic compare of a table entry against a UTF-8 byte sequence.
+ * Both use plain byte order, which is exactly how cjk_font.h is sorted. */
+static int cjk_cmp(const struct cjk_glyph *g, const char *buf, size_t len) {
+    size_t gl = g->utf8_len;
+    size_t n = gl < len ? gl : len;
+    for (size_t i = 0; i < n; i++) {
+        int d = (int)g->utf8[i] - (int)(uint8_t)buf[i];
+        if (d) return d;
+    }
+    if (gl == len) return 0;
+    return (gl < len) ? -1 : 1;
+}
+
 /* Look up a CJK glyph for the UTF-8 sequence at buf[0..len-1]. Returns the
- * glyph pointer, or NULL if it is not bundled. */
+ * glyph pointer, or NULL if it is not bundled. The table is sorted by UTF-8
+ * bytes (see cjk_font.h), so this is a binary search. */
 static const struct cjk_glyph *cjk_lookup(const char *buf, size_t len) {
-    for (size_t i = 0; i < CJK_GLYPH_COUNT; i++) {
-        const struct cjk_glyph *g = &cjk_glyphs[i];
-        if ((size_t)g->utf8_len == len) {
-            size_t k;
-            for (k = 0; k < len; k++) {
-                if (g->utf8[k] != (uint8_t)buf[k]) break;
-            }
-            if (k == len) return g;
-        }
+    size_t lo = 0, hi = CJK_GLYPH_COUNT;
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2;
+        int c = cjk_cmp(&cjk_glyphs[mid], buf, len);
+        if (c == 0) return &cjk_glyphs[mid];
+        if (c < 0) lo = mid + 1;
+        else hi = mid;
     }
     return 0;
 }
@@ -283,24 +294,23 @@ static void fb_clear(struct limine_framebuffer *fb, uint32_t color) {
     for (size_t i = 0; i < count; i++) base[i] = color;
 }
 
-/* Erase a single character cell (full 8x16 block) to the background. */
-static void erase_cell(size_t col, size_t row) {
+/* Clear one text row across the full pixel band. A per-cell erase leaves the
+ * 1 px inter-cell gaps untouched, which shows up as vertical stripes behind
+ * 16 px CJK glyphs; clearing the band avoids that. */
+static void clear_text_row(size_t row) {
     volatile uint32_t *base = g_fb->address;
-    size_t px0 = col * STRIDE_X;
-    size_t py0 = row * STRIDE_Y;
-    for (size_t ry = 0; ry < CELL_H; ry++) {
-        size_t py = py0 + ry;
-        if (py >= g_fb->height) continue;
-        for (size_t dx = 0; dx < CELL_W; dx++) {
-            size_t px = px0 + dx;
-            if (px < g_fb->width) base[py * (g_fb->pitch / 4) + px] = 0;
-        }
+    size_t pitch = g_fb->pitch / 4;
+    size_t y0 = row * STRIDE_Y;
+    for (size_t y = 0; y < STRIDE_Y; y++) {
+        size_t py = y0 + y;
+        if (py >= g_fb->height) break;
+        for (size_t x = 0; x < g_fb->width; x++) base[py * pitch + x] = 0;
     }
 }
 
 /* Erase every glyph on one screen row, then redraw the line content. */
 static void redraw_input_row(void) {
-    for (size_t col = 0; col < g_cols; col++) erase_cell(col, g_cur_row);
+    clear_text_row(g_cur_row);
     /* prompt "> " then the buffered text, text starts at column 2 */
     draw_char_at(g_fb, '>', 0, g_cur_row, 0x00CCCCCCu);
     draw_char_at(g_fb, ' ', 1, g_cur_row, 0x00CCCCCCu);
@@ -550,34 +560,43 @@ static void refresh_candidates(void) {
     }
 }
 
-/* Erase the whole candidate bar row, pixel-clean so CJK glyphs (16 px wide)
- * leave no right-half residue. */
+/* The candidate bar always sits directly under the input prompt. Derive it
+ * from g_cur_row instead of caching it: the prompt moves down on every submit,
+ * and a cached row would leave the bar stranded on an older line. */
+static size_t cand_row(void) { return g_cur_row + 1; }
+
+/* Erase the candidate bar row, if it is on screen. */
 static void erase_cand_row(void) {
-    if (g_cand_row >= g_rows) return;
-    volatile uint32_t *base = g_fb->address;
-    size_t pitch = g_fb->pitch / 4;
-    size_t y0 = g_cand_row * STRIDE_Y;
-    for (size_t y = 0; y < STRIDE_Y; y++) {
-        size_t py = y0 + y;
-        if (py >= g_fb->height) break;
-        for (size_t x = 0; x < g_fb->width; x++) base[py * pitch + x] = 0;
-    }
+    size_t row = cand_row();
+    if (row >= g_rows) return;
+    clear_text_row(row);
+}
+
+/* Keep one spare row under the prompt while the IME is active: if the prompt
+ * sits on the last row, scroll so the bar still fits below it. */
+static void ensure_cand_room(void) {
+    if (g_cur_row + 1 < g_rows) return;
+    scroll_up();
+    g_cur_row = g_rows - 2;   /* leaves the last row free for the bar */
+    redraw_input_row();
 }
 
 /* Draw the candidate bar under the input row: 拼音  1.你 2.好 ... */
 static void draw_candidates(void) {
     erase_cand_row();
-    if (!g_ime_on || g_cand_row >= g_rows) return;
+    if (!g_ime_on) return;
+    size_t row = cand_row();
+    if (row >= g_rows) return;
     size_t col = 0;
     for (size_t i = 0; i < g_py_len; i++) {
-        draw_char_at(g_fb, g_pinyin[i], col, g_cand_row, 0x0088CCFFu);
+        draw_char_at(g_fb, g_pinyin[i], col, row, 0x0088CCFFu);
         col++;
     }
     for (size_t i = 0; i < g_cand_n; i++) {
         col++;  /* gap between candidates */
-        draw_char_at(g_fb, (char)('1' + (int)i), col, g_cand_row, 0x00CCCCCCu); col++;
-        draw_char_at(g_fb, '.', col, g_cand_row, 0x00CCCCCCu); col++;
-        col += draw_codepoint_at(g_cands[i], xstrlen(g_cands[i]), col, g_cand_row, 0x00FFFFFFu);
+        draw_char_at(g_fb, (char)('1' + (int)i), col, row, 0x00CCCCCCu); col++;
+        draw_char_at(g_fb, '.', col, row, 0x00CCCCCCu); col++;
+        col += draw_codepoint_at(g_cands[i], xstrlen(g_cands[i]), col, row, 0x00FFFFFFu);
     }
 }
 
@@ -588,16 +607,11 @@ static void ime_pick(size_t idx) {
     ime_reset();
 }
 
-/* Command placeholder: echo the submitted line. Real dispatch hooks go here. */
+/* Command placeholder: report the submitted line. Real dispatch hooks go here.
+ * The prompt line itself stays on screen as the record of what was typed, so
+ * only the reply is printed below it. */
 static void run_command(void) {
     g_line[g_len] = 0;
-    /* echo "> <cmd>" on its own line, then a reply line */
-    char echo[MAX_LINE + 8];
-    size_t p = 0;
-    echo[p++] = '>'; echo[p++] = ' ';
-    for (size_t i = 0; i < g_len && p < sizeof(echo) - 2; i++) echo[p++] = g_line[i];
-    echo[p] = 0;
-    print_line(echo, 0x00AAAAAAu);
 
     if (g_len == 0) {
         print_line("（空命令）", 0x00888888u);
@@ -613,8 +627,14 @@ static void run_command(void) {
 
     /* The echo and reply already occupy the current rows; park the next input
      * prompt on a fresh row so redrawing the empty input line cannot erase the
-     * reply just printed. */
-    if (g_cur_row + 1 < g_rows) g_cur_row++;
+     * reply just printed. At the bottom of the screen the reply was drawn on
+     * the last row, so scroll it up first instead of reusing that row. */
+    if (g_cur_row + 1 >= g_rows) {
+        scroll_up();
+        g_cur_row = g_rows - 1;
+    } else {
+        g_cur_row++;
+    }
 }
 
 /* Drain one scancode from the data port and update the line. */
@@ -648,7 +668,7 @@ static void kbd_poll(int cursor_on) {
                 /* Toggle pinyin IME / direct ASCII input. */
                 g_ime_on = !g_ime_on;
                 ime_reset();
-                g_cand_row = g_cur_row + 1;
+                if (g_ime_on) ensure_cand_room();
                 redraw_input_row();
                 draw_candidates();
                 break;
@@ -701,15 +721,18 @@ static void kbd_poll(int cursor_on) {
                             g_pinyin[g_py_len++] = c;
                             g_pinyin[g_py_len] = 0;
                             refresh_candidates();
+                            ensure_cand_room();
                             draw_candidates();
                         }
                     } else if (c >= '1' && c <= '8') {
                         ime_pick((size_t)(c - '1'));
                         refresh_input(cursor_on);
+                        ensure_cand_room();
                         draw_candidates();
                     } else if (c == ' ') {
                         ime_pick(0);
                         refresh_input(cursor_on);
+                        ensure_cand_room();
                         draw_candidates();
                     }
                 } else {
@@ -746,7 +769,6 @@ void kmain(void) {
     g_ime_on = 0;
     ime_reset();
     g_cur_row = 2;
-    g_cand_row = g_cur_row + 1;
 
     if (tsc_frequency_request.response) {
         g_tsc_freq = tsc_frequency_request.response->frequency;

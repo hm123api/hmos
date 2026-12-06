@@ -16,7 +16,7 @@
 | `limine.h` / `font.h` | Limine 协议头、内置 8×16 字体 |
 | `cjk_font.h` | 内置 16×16 中文字库（由生成脚本产出，随源码入库） |
 | `pinyin_map.h` | 内置拼音 → 汉字候选表（生成器产出，随源码入库） |
-| `tools\gen_cjk_font.py` | Pillow 从系统黑体取模生成字库 / 拼音表的脚本 |
+| `tools\gen_cjk_font.py` | Pillow 从系统黑体取模 + pypinyin 取音，生成字库与拼音表 |
 | `tools\pinyin_data.py` | 拼音字典数据源（`(拼音, 汉字)` 列表，单一维护入口） |
 | `linker.lds` | 内核 ELF64 链接脚本 |
 | `limine.conf` | Limine 引导菜单配置 |
@@ -40,6 +40,7 @@
 | OVMF/EDK2 固件（普通 + 安全引导 code/vars） | 本机实测版本 | `tools\ovmf\edk2-ovmf-bins\` |
 | 本地 Python 包（pyfatfs / fs / six / appdirs / setuptools） | 见 `tools\pylib` | 由 `PYTHONPATH=tools\pylib` 引入 |
 | Pillow（仅构建期，生成字库用，`.gitignore` 排除） | 13.0.0 | `tools\pylib\PIL`，按需 `pip install --target tools\pylib Pillow` |
+| pypinyin（仅构建期，取汉字读音用，`.gitignore` 排除） | 0.55.0 | `tools\pylib\pypinyin`，按需 `pip install --target tools\pylib pypinyin` |
 
 系统级工具（不在 `tools\`，需单独安装；默认按常见安装路径查找，也可用环境变量覆盖）：
 
@@ -88,42 +89,49 @@ build_hmos.bat
 
 # 拼音输入法冒烟测试：Tab 进拼音，打 ni/hao，数字选字上屏，核对候选栏与上屏汉字
 .\qemu_test\run_ime_test.ps1
+
+# 换行后候选栏跟随测试：连提交多行后继续输入，候选栏必须贴在当前提示符下一行
+.\qemu_test\run_ime_line_test.ps1 -Lines 2      # 普通换行场景
+.\qemu_test\run_ime_line_test.ps1 -Lines 50 -Delay 45   # 刷满屏幕、触发滚屏
 ```
 
 ### 内核 Shell（UTF-8 行模型 + 中文渲染 + 拼音输入法）
 
 `kernel.c` 在帧缓冲上实现了一个最简命令行：PS/2 端口 0x60 轮询扫描码，行缓冲 + 光标定位，
 支持可打印字符插入、退格、左右方向键、Del、回车提交；方向键 / Del 走 E0 扩展扫描码前缀。
-回车后回显命令行并输出占位回复，命令派发钩子留在 `run_command()`。光标为纯色块 + 反色字形，
-每次重绘整格先擦干净，不做跨帧叠加，因此不会在字符格上留残影；闪烁节拍基于 Limine TSC
-频率请求，按真实 500ms 翻转。
+回车后提交整行、在下一行输出占位回复（输入行本身留在屏上作为记录），命令派发钩子留在
+`run_command()`。光标为纯色块 + 反色字形，每次重绘按整行像素带擦净，不做跨帧叠加；闪烁节拍
+基于 Limine TSC 频率请求，按真实 500ms 翻转。
 
 行模型按 **UTF-8 码点**而非单字节组织：`utf8_decode` 解出码点与续接长度，退格 / 删除 /
 左右方向键都在码点边界上移动，不会拆碎中文；宽度统计 CJK 占两列、ASCII 占一列，光标列位与
-块宽随当前码点自适应。绘制层把 ASCII 8×16 位图与内置 **16×16 中文字库**（`cjk_font.h`）
-分开处理，字库未收录的码点画跨两列空心方框兜底。
+块宽随当前码点自适应。绘制层把 ASCII 8×16 位图与内置 **16×16 中文字库**（`cjk_font.h`，
+**GB2312 全部 6763 汉字** + 全角标点）分开处理，字库按 UTF-8 字节序排列、内核二分查找；
+未收录的码点画跨两列空心方框兜底。
 
 #### 内置小型拼音输入法
 
 `kernel.c` 内置一个无外部依赖的拼音 IME：
 
-- **Tab** 在「直输 ASCII / 拼音候选」之间切换；进入拼音模式后下方出现候选栏。
+- **Tab** 在「直输 ASCII / 拼音候选」之间切换；进入拼音模式后，候选栏固定贴在**当前**提示符
+  下一行（提示符换行后自动跟随；提示符在末行时先滚屏腾出一行）。
 - 敲小写字母累积拼音；候选先按拼音精确匹配，不足时用前缀匹配补足，最多 8 个。
 - **数字 1–8** 上屏对应候选；**空格** 上屏第一个候选；**退格** 删拼音字母（拼音空时退回删命令行）；
   **Esc** 清空拼音缓冲；**回车** 提交整行。
 - 候选汉字直接插入命令行的 UTF-8 码点序列，走与普通中文一致的绘制 / 回退路径。
 
-拼音字典在 `tools\pinyin_data.py` 维护（`(拼音, 汉字)` 列表），生成器据此产出 `pinyin_map.h`，
-并把字典里所有汉字并入 `cjk_font.h` 字库，保证候选都有字形。
+拼音字典 = `tools\pinyin_data.py` 里手工维护的**高频词表**（排前面，优先占用候选位）+ 由
+pypinyin 为 GB2312 全部汉字生成的多音字全量读音（排后面兜底），合计约 9 千条「拼音→汉字」。
+生成器据此产出 `pinyin_map.h`，并把字典里的所有汉字并入 `cjk_font.h`。
 
 #### 字库 / 字典生成
 
 字库与拼音表由 `tools\gen_cjk_font.py` 用 Pillow 从系统黑体（`C:\Windows\Fonts\simhei.ttf`）
-渲染 16×16 位图后取模生成；Pillow 仅为构建期依赖、不入库，重建字库与字典：
+渲染 16×16 位图取模、用 pypinyin 生成读音；两者都只是构建期依赖、不入库，重建：
 
 ```powershell
 $env:PYTHONPATH = "$pwd\tools\pylib"
-pip install --target tools\pylib Pillow
+pip install --target tools\pylib Pillow pypinyin
 python tools\gen_cjk_font.py
 ```
 

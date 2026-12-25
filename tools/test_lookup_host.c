@@ -71,6 +71,35 @@ int main(void) {
         if (!hits) ok = 0;
     }
 
+    /* whole-word phrases: exact pinyin key maps back to the phrase, first slot */
+    const char *phrases[][2] = {
+        { "nihao", "你好" }, { "zhongwen", "中文" }, { "caozuoxitong", "操作系统" },
+        { "anquanyindao", "安全引导" }, { "shenme", "什么" },
+    };
+    for (size_t p = 0; p < sizeof(phrases) / sizeof(phrases[0]); p++) {
+        const char *first = 0;
+        int hits = 0;
+        for (int i = 0; i < PINYIN_ENTRY_COUNT; i++) {
+            if (!strcmp(pinyin_table[i].pinyin, phrases[p][0])) {
+                if (!first) first = pinyin_table[i].hanzi;
+                hits++;
+            }
+        }
+        int match = first && !strcmp(first, phrases[p][1]);
+        printf("  phrase %s -> %d entries, first=%s (%s)\n",
+               phrases[p][0], hits, first ? first : "-", match ? "ok" : "BAD");
+        if (!match) ok = 0;
+    }
+
+    /* every entry must fit the kernel's 16-byte candidate buffer */
+    int longest = 0;
+    for (int i = 0; i < PINYIN_ENTRY_COUNT; i++) {
+        int n = (int)strlen(pinyin_table[i].hanzi);
+        if (n > longest) longest = n;
+        if (n == 0 || n > 15) { printf("  BAD LEN %d at %d\n", n, i); ok = 0; }
+    }
+    printf("longest hanzi entry = %d bytes\n", longest);
+
     printf("RESULT=%s\n", ok ? "PASS" : "FAIL");
     return ok ? 0 : 1;
 }

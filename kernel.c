@@ -1,7 +1,9 @@
 /* HMOS Limine-protocol x86_64 kernel (shared BIOS + UEFI Limine chainload).
  * Higher-half, freestanding C. Draws 8x16 ASCII and 16x16 CJK to the
- * framebuffer. UTF-8 codepoint line model plus a built-in mini pinyin IME.
- */
+ * framebuffer. UTF-8 codepoint line model, a built-in mini pinyin IME with
+ * whole-word phrase candidates, command history, and a small built-in
+ * command set (help/about/version/time/uptime/firmware/mem/clear/echo/reboot,
+ * with Chinese aliases). */
 #include <stdint.h>
 #include <stddef.h>
 #include "limine.h"
@@ -29,6 +31,12 @@ static volatile struct limine_firmware_type_request firmware_type_request = {
 __attribute__((used, section(".limine_requests")))
 static volatile struct limine_tsc_frequency_request tsc_frequency_request = {
     .id = LIMINE_TSC_FREQUENCY_REQUEST_ID,
+    .revision = 0
+};
+
+__attribute__((used, section(".limine_requests")))
+static volatile struct limine_memmap_request memmap_request = {
+    .id = LIMINE_MEMMAP_REQUEST_ID,
     .revision = 0
 };
 
@@ -66,6 +74,8 @@ static volatile uint64_t limine_requests_end_marker[] = LIMINE_REQUESTS_END_MARK
 #define SCAN_CAPS      0x3a
 #define SCAN_LEFT      0x4b
 #define SCAN_RIGHT     0x4d
+#define SCAN_UP        0x48
+#define SCAN_DOWN      0x50
 #define SCAN_DEL       0x53
 #define SCAN_EXT_PREFIX 0xe0
 
@@ -87,11 +97,12 @@ static int    g_ext;      /* next make-code follows an E0 extended prefix */
 /* ---- mini pinyin IME state ---- */
 #define IME_MAX_CAND 8
 #define IME_PY_LEN   32
+#define IME_CAND_BYTES 16    /* UTF-8 bytes per candidate (up to 5 hanzi) */
 
 static int    g_ime_on;                 /* 1 = pinyin candidate mode */
 static char   g_pinyin[IME_PY_LEN];     /* pinyin letters being typed */
 static size_t g_py_len;
-static char   g_cands[IME_MAX_CAND][4]; /* candidate hanzi (UTF-8) */
+static char   g_cands[IME_MAX_CAND][IME_CAND_BYTES]; /* candidate words (UTF-8) */
 static size_t g_cand_n;                 /* candidates matched so far */
 
 static uint64_t g_tsc_freq = 0;   /* TSC ticks per second, 0 if unavailable */
@@ -192,6 +203,10 @@ static inline uint8_t inb(uint16_t port) {
     uint8_t v;
     __asm__ volatile ("inb %1, %0" : "=a"(v) : "Nd"(port));
     return v;
+}
+
+static inline void outb(uint16_t port, uint8_t v) {
+    __asm__ volatile ("outb %0, %1" : : "a"(v), "Nd"(port));
 }
 
 static inline void io_wait(void) {
@@ -522,8 +537,20 @@ static void ime_reset(void) {
     g_cand_n = 0;
 }
 
-/* Collect up to IME_MAX_CAND hanzi whose pinyin matches the buffer.
- * Exact pinyin wins; a prefix match fills any leftover slots. */
+/* Append a candidate word (one hanzi or a whole phrase) unless it is already
+ * listed or the bar is full. */
+static void cand_add(const char *hz) {
+    if (g_cand_n >= IME_MAX_CAND) return;
+    size_t n = xstrlen(hz);
+    if (n == 0 || n > IME_CAND_BYTES - 1) return;
+    for (size_t k = 0; k < g_cand_n; k++) if (xstrcmp(g_cands[k], hz) == 0) return;
+    for (size_t b = 0; b <= n; b++) g_cands[g_cand_n][b] = hz[b];
+    g_cand_n++;
+}
+
+/* Collect up to IME_MAX_CAND words whose pinyin matches the buffer.
+ * Exact pinyin wins (single characters and whole-word phrases alike);
+ * a prefix match fills any leftover slots. */
 static void refresh_candidates(void) {
     g_cand_n = 0;
     if (g_py_len == 0) return;
@@ -532,30 +559,14 @@ static void refresh_candidates(void) {
     for (size_t i = 0; i < PINYIN_ENTRY_COUNT && g_cand_n < IME_MAX_CAND; i++) {
         const char *py = pinyin_table[i].pinyin;
         if (xstrlen(py) == g_py_len && xstrcmp(py, g_pinyin) == 0) {
-            const char *hz = pinyin_table[i].hanzi;
-            size_t n = xstrlen(hz); if (n > 3) n = 3;
-            size_t k;
-            for (k = 0; k < g_cand_n; k++) if (xstrcmp(g_cands[k], hz) == 0) break;
-            if (k == g_cand_n) {
-                for (size_t b = 0; b < n; b++) g_cands[g_cand_n][b] = hz[b];
-                g_cands[g_cand_n][n] = 0;
-                g_cand_n++;
-            }
+            cand_add(pinyin_table[i].hanzi);
         }
     }
     /* prefix match fills the rest */
     for (size_t i = 0; i < PINYIN_ENTRY_COUNT && g_cand_n < IME_MAX_CAND; i++) {
         const char *py = pinyin_table[i].pinyin;
         if (xstrncmp(py, g_pinyin, g_py_len) == 0) {
-            const char *hz = pinyin_table[i].hanzi;
-            size_t k;
-            for (k = 0; k < g_cand_n; k++) if (xstrcmp(g_cands[k], hz) == 0) break;
-            if (k == g_cand_n) {
-                size_t n = xstrlen(hz); if (n > 3) n = 3;
-                for (size_t b = 0; b < n; b++) g_cands[g_cand_n][b] = hz[b];
-                g_cands[g_cand_n][n] = 0;
-                g_cand_n++;
-            }
+            cand_add(pinyin_table[i].hanzi);
         }
     }
 }
@@ -581,6 +592,19 @@ static void ensure_cand_room(void) {
     redraw_input_row();
 }
 
+/* Draw a NUL-terminated UTF-8 string at `col` on `row`; returns columns used. */
+static size_t draw_string_at(const char *s, size_t col, size_t row, uint32_t fg) {
+    size_t len = xstrlen(s), i = 0;
+    while (i < len) {
+        int seq;
+        utf8_decode(s + i, len - i, &seq);
+        if (seq <= 0) seq = 1;
+        col += draw_codepoint_at(s + i, len - i, col, row, fg);
+        i += (size_t)seq;
+    }
+    return col;
+}
+
 /* Draw the candidate bar under the input row: 拼音  1.你 2.好 ... */
 static void draw_candidates(void) {
     erase_cand_row();
@@ -596,7 +620,7 @@ static void draw_candidates(void) {
         col++;  /* gap between candidates */
         draw_char_at(g_fb, (char)('1' + (int)i), col, row, 0x00CCCCCCu); col++;
         draw_char_at(g_fb, '.', col, row, 0x00CCCCCCu); col++;
-        col += draw_codepoint_at(g_cands[i], xstrlen(g_cands[i]), col, row, 0x00FFFFFFu);
+        col = draw_string_at(g_cands[i], col, row, 0x00FFFFFFu);
     }
 }
 
@@ -607,16 +631,282 @@ static void ime_pick(size_t idx) {
     ime_reset();
 }
 
-/* Command placeholder: report the submitted line. Real dispatch hooks go here.
- * The prompt line itself stays on screen as the record of what was typed, so
- * only the reply is printed below it. */
+/* ---- shell commands + history ---- */
+
+#define HMOS_VERSION "0.3"
+#define HIST_MAX 16
+
+static char     g_hist[HIST_MAX][MAX_LINE]; /* newest at [0] */
+static size_t   g_hist_n;
+static int      g_hist_pos = -1;            /* -1 = current (new) line */
+static uint64_t g_boot_tsc;                 /* TSC at shell start, for uptime */
+static uint64_t g_fw_type = ~0ull;          /* limine firmware type, ~0 = unknown */
+
+/* ASCII-case-insensitive full comparison (non-ASCII bytes compare verbatim). */
+static int streq_ci(const char *a, const char *b) {
+    for (;;) {
+        unsigned char ca = (unsigned char)*a, cb = (unsigned char)*b;
+        if (ca >= 'A' && ca <= 'Z') ca = (unsigned char)(ca - 'A' + 'a');
+        if (cb >= 'A' && cb <= 'Z') cb = (unsigned char)(cb - 'A' + 'a');
+        if (ca != cb) return 0;
+        if (!ca) return 1;
+        a++; b++;
+    }
+}
+
+/* If `s` starts with `prefix` (ASCII-case-insensitive), return the remainder. */
+static const char *after_prefix_ci(const char *s, const char *prefix) {
+    while (*prefix) {
+        unsigned char ca = (unsigned char)*s;
+        unsigned char cb = (unsigned char)*prefix;
+        if (ca >= 'A' && ca <= 'Z') ca = (unsigned char)(ca - 'A' + 'a');
+        if (cb >= 'A' && cb <= 'Z') cb = (unsigned char)(cb - 'A' + 'a');
+        if (ca != cb) return 0;
+        s++; prefix++;
+    }
+    return s;
+}
+
+static char *str_append(char *p, const char *s) {
+    while (*s) *p++ = *s++;
+    return p;
+}
+
+static char *u_append(char *p, uint64_t v, unsigned width) {
+    char tmp[24];
+    unsigned n = 0;
+    do { tmp[n++] = (char)('0' + (v % 10)); v /= 10; } while (v && n < sizeof(tmp));
+    while (n < width && n < sizeof(tmp)) tmp[n++] = '0';
+    while (n) *p++ = tmp[--n];
+    return p;
+}
+
+/* ---- history ---- */
+
+static void hist_push(const char *line) {
+    if (g_hist_n < HIST_MAX) g_hist_n++;
+    for (size_t i = g_hist_n - 1; i > 0; i--) {
+        for (size_t b = 0; b < MAX_LINE; b++) g_hist[i][b] = g_hist[i - 1][b];
+    }
+    size_t b = 0;
+    while (line[b] && b < MAX_LINE - 1) { g_hist[0][b] = line[b]; b++; }
+    g_hist[0][b] = 0;
+    g_hist_pos = -1;
+}
+
+static void hist_show(int pos) {
+    size_t n = 0;
+    if (pos >= 0) {
+        const char *src = g_hist[pos];
+        while (src[n] && n < MAX_LINE - 1) { g_line[n] = src[n]; n++; }
+    }
+    g_line[n] = 0;
+    g_len = n;
+    g_cursor = n;
+}
+
+static void hist_prev(void) {
+    if (g_hist_n == 0) return;
+    if (g_hist_pos + 1 < (int)g_hist_n) g_hist_pos++;
+    hist_show(g_hist_pos);
+}
+
+static void hist_next(void) {
+    if (g_hist_pos < 0) return;
+    g_hist_pos--;
+    hist_show(g_hist_pos);
+}
+
+/* ---- individual commands ---- */
+
+static void cmd_help(void) {
+    print_line("可用命令（中英文均可，输入后回车执行）：", 0x0088CCFFu);
+    print_line("  帮助 help         显示本列表", 0x00FFFFFFu);
+    print_line("  关于 about        系统信息", 0x00FFFFFFu);
+    print_line("  版本 version      版本号", 0x00FFFFFFu);
+    print_line("  时间 time         当前日期与时间", 0x00FFFFFFu);
+    print_line("  运行时间 uptime   本次开机时长", 0x00FFFFFFu);
+    print_line("  固件 firmware     当前启动固件（BIOS 或 UEFI）", 0x00FFFFFFu);
+    print_line("  内存 mem          可用内存大小", 0x00FFFFFFu);
+    print_line("  清屏 clear        清空屏幕", 0x00FFFFFFu);
+    print_line("  回显 echo 文字    原样输出文字", 0x00FFFFFFu);
+    print_line("  重启 reboot       重新启动电脑", 0x00FFFFFFu);
+    print_line("提示：按 Tab 切换中文输入法，上下方向键翻历史命令。", 0x00888888u);
+}
+
+static void cmd_firmware(void) {
+    if (g_fw_type == LIMINE_FIRMWARE_TYPE_X86BIOS)
+        print_line("当前固件：BIOS（传统模式）", 0x00FFFFFFu);
+    else if (g_fw_type == LIMINE_FIRMWARE_TYPE_EFI64)
+        print_line("当前固件：UEFI x64", 0x00FFFFFFu);
+    else if (g_fw_type == LIMINE_FIRMWARE_TYPE_EFI32)
+        print_line("当前固件：UEFI x86", 0x00FFFFFFu);
+    else
+        print_line("当前固件：未知", 0x00FFFFFFu);
+}
+
+static void cmd_about(void) {
+    char buf[160];
+    char *p;
+    print_line("关于 HMOS", 0x0088CCFFu);
+
+    p = str_append(buf, "  版本："); p = str_append(p, HMOS_VERSION); *p = 0;
+    print_line(buf, 0x00FFFFFFu);
+
+    print_line("  架构：x86_64 裸机内核（Limine 引导协议）", 0x00FFFFFFu);
+
+    p = str_append(buf, "  固件：");
+    if (g_fw_type == LIMINE_FIRMWARE_TYPE_X86BIOS) p = str_append(p, "BIOS（传统模式）");
+    else if (g_fw_type == LIMINE_FIRMWARE_TYPE_EFI64) p = str_append(p, "UEFI x64");
+    else if (g_fw_type == LIMINE_FIRMWARE_TYPE_EFI32) p = str_append(p, "UEFI x86");
+    else p = str_append(p, "未知");
+    *p = 0;
+    print_line(buf, 0x00FFFFFFu);
+
+    p = str_append(buf, "  显示：");
+    p = u_append(p, g_fb->width, 1); p = str_append(p, "x");
+    p = u_append(p, g_fb->height, 1); p = str_append(p, " 32 位帧缓冲"); *p = 0;
+    print_line(buf, 0x00FFFFFFu);
+
+    print_line("  输入：PS/2 键盘 · 内置拼音输入法（Tab 切换）", 0x00FFFFFFu);
+    print_line("  字库：GB2312 全部 6763 个汉字 + 常用词组", 0x00FFFFFFu);
+}
+
+static uint64_t uptime_seconds(void) {
+    if (!g_tsc_freq || !g_boot_tsc) return 0;
+    return (rdtsc() - g_boot_tsc) / g_tsc_freq;
+}
+
+static void cmd_uptime(void) {
+    uint64_t s = uptime_seconds();
+    char buf[96];
+    char *p;
+    p = str_append(buf, "系统已运行：");
+    p = u_append(p, s / 3600, 1); p = str_append(p, " 小时 ");
+    p = u_append(p, (s / 60) % 60, 1); p = str_append(p, " 分 ");
+    p = u_append(p, s % 60, 1); p = str_append(p, " 秒");
+    *p = 0;
+    print_line(buf, 0x00FFFFFFu);
+}
+
+static uint8_t cmos_read(uint8_t reg) {
+    outb(0x70, reg);
+    io_wait();
+    return inb(0x71);
+}
+
+static void cmd_time(void) {
+    /* wait out any in-progress RTC update */
+    for (int i = 0; i < 1000000; i++) if (!(cmos_read(0x0A) & 0x80)) break;
+
+    uint8_t sec  = cmos_read(0x00), min  = cmos_read(0x02), hour = cmos_read(0x04);
+    uint8_t day  = cmos_read(0x07), mon  = cmos_read(0x08), year = cmos_read(0x09);
+    uint8_t b    = cmos_read(0x0B);
+
+    int pm = (hour & 0x80) != 0;
+    hour &= 0x7f;
+    if (!(b & 0x04)) {  /* BCD encoded */
+        sec  = (uint8_t)((sec  >> 4) * 10 + (sec  & 0x0f));
+        min  = (uint8_t)((min  >> 4) * 10 + (min  & 0x0f));
+        hour = (uint8_t)((hour >> 4) * 10 + (hour & 0x0f));
+        day  = (uint8_t)((day  >> 4) * 10 + (day  & 0x0f));
+        mon  = (uint8_t)((mon  >> 4) * 10 + (mon  & 0x0f));
+        year = (uint8_t)((year >> 4) * 10 + (year & 0x0f));
+    }
+    if (!(b & 0x02)) {  /* 12-hour clock */
+        if (pm && hour < 12) hour = (uint8_t)(hour + 12);
+        if (!pm && hour == 12) hour = 0;
+    }
+
+    char buf[64];
+    char *p;
+    p = str_append(buf, "现在是：");
+    p = u_append(p, 2000u + year, 4); p = str_append(p, "-");
+    p = u_append(p, mon, 2); p = str_append(p, "-");
+    p = u_append(p, day, 2); p = str_append(p, " ");
+    p = u_append(p, hour, 2); p = str_append(p, ":");
+    p = u_append(p, min, 2); p = str_append(p, ":");
+    p = u_append(p, sec, 2);
+    *p = 0;
+    print_line(buf, 0x00FFFFFFu);
+}
+
+static void cmd_mem(void) {
+    /* Sum genuinely usable RAM. Taking the highest address would count the
+     * firmware's high MMIO/ACPI holes near 4 GB and wildly over-report. */
+    uint64_t usable = 0;
+    if (memmap_request.response) {
+        struct limine_memmap_response *r = memmap_request.response;
+        for (uint64_t i = 0; i < r->entry_count; i++) {
+            struct limine_memmap_entry *e = r->entries[i];
+            if (e->type == LIMINE_MEMMAP_USABLE) usable += e->length;
+        }
+    }
+    char buf[64];
+    char *p = str_append(buf, "可用内存：");
+    p = u_append(p, usable >> 20, 1);
+    p = str_append(p, " MB");
+    *p = 0;
+    print_line(buf, 0x00FFFFFFu);
+}
+
+static void cmd_reboot(void) {
+    print_line("正在重启电脑…", 0x00FFCC66u);
+    for (volatile int i = 0; i < 2000000; i++) io_wait();
+    outb(0x64, 0xFE);                    /* 8042 pulse reset line */
+    for (volatile int i = 0; i < 2000000; i++) io_wait();
+    outb(0xCF9, 0x06);                   /* reset-control port fallback */
+    for (volatile int i = 0; i < 2000000; i++) io_wait();
+    hcf();
+}
+
+/* Dispatch the submitted line. The prompt line itself stays on screen as the
+ * record of what was typed, so only the reply is printed below it. */
 static void run_command(void) {
     g_line[g_len] = 0;
+    int cleared = 0;
 
     if (g_len == 0) {
         print_line("（空命令）", 0x00888888u);
     } else {
-        print_line("HMOS：已收到命令。", 0x00FFFFFFu);
+        hist_push(g_line);
+        const char *arg;
+
+        if (streq_ci(g_line, "帮助") || streq_ci(g_line, "help") || streq_ci(g_line, "?")) {
+            cmd_help();
+        } else if (streq_ci(g_line, "关于") || streq_ci(g_line, "about")) {
+            cmd_about();
+        } else if (streq_ci(g_line, "版本") || streq_ci(g_line, "version") || streq_ci(g_line, "ver")) {
+            print_line("HMOS 版本 " HMOS_VERSION, 0x00FFFFFFu);
+        } else if (streq_ci(g_line, "时间") || streq_ci(g_line, "日期") ||
+                   streq_ci(g_line, "time") || streq_ci(g_line, "date")) {
+            cmd_time();
+        } else if (streq_ci(g_line, "运行时间") || streq_ci(g_line, "uptime")) {
+            cmd_uptime();
+        } else if (streq_ci(g_line, "固件") || streq_ci(g_line, "firmware")) {
+            cmd_firmware();
+        } else if (streq_ci(g_line, "内存") || streq_ci(g_line, "mem") || streq_ci(g_line, "memory")) {
+            cmd_mem();
+        } else if (streq_ci(g_line, "清屏") || streq_ci(g_line, "clear") || streq_ci(g_line, "cls")) {
+            cleared = 1;   /* screen is wiped after the line buffer is reset */
+        } else if (streq_ci(g_line, "重启") || streq_ci(g_line, "reboot")) {
+            cmd_reboot();
+        } else if ((arg = after_prefix_ci(g_line, "echo ")) != 0 ||
+                   (arg = after_prefix_ci(g_line, "回显 ")) != 0) {
+            while (*arg == ' ') arg++;
+            if (*arg) print_line(arg, 0x00FFFFFFu);
+            else print_line("用法：echo 文字", 0x00888888u);
+        } else {
+            char buf[MAX_LINE + 64];
+            char *p = str_append(buf, "未知命令：");
+            size_t n = xstrlen(g_line);
+            if (n > MAX_LINE - 1) n = MAX_LINE - 1;
+            for (size_t i = 0; i < n; i++) p[i] = g_line[i];
+            p += n;
+            p = str_append(p, "。输入 帮助 查看可用命令。");
+            *p = 0;
+            print_line(buf, 0x00FF9999u);
+        }
     }
 
     /* reset buffer for the next entry */
@@ -624,11 +914,18 @@ static void run_command(void) {
     g_cursor = 0;
     g_line[0] = 0;
     ime_reset();
+    g_hist_pos = -1;
 
-    /* The echo and reply already occupy the current rows; park the next input
-     * prompt on a fresh row so redrawing the empty input line cannot erase the
-     * reply just printed. At the bottom of the screen the reply was drawn on
-     * the last row, so scroll it up first instead of reusing that row. */
+    if (cleared) {
+        fb_clear(g_fb, 0);
+        g_cur_row = 0;
+        return;
+    }
+
+    /* Park the next input prompt on a fresh row so redrawing the empty input
+     * line cannot erase the reply just printed. At the bottom of the screen the
+     * reply was drawn on the last row, so scroll it up first instead of reusing
+     * that row. */
     if (g_cur_row + 1 >= g_rows) {
         scroll_up();
         g_cur_row = g_rows - 1;
@@ -676,10 +973,14 @@ static void kbd_poll(int cursor_on) {
                 if (g_ime_on) { ime_reset(); draw_candidates(); }
                 break;
             case SCAN_SPACE:
-                if (g_ime_on) {
+                if (g_ime_on && g_py_len > 0) {
+                    /* finish the composition: space picks the first candidate */
                     ime_pick(0);
                     refresh_input(cursor_on);
                     draw_candidates();
+                } else {
+                    line_insert(' ');
+                    refresh_input(cursor_on);
                 }
                 break;
             case SCAN_ENTER:
@@ -711,6 +1012,12 @@ static void kbd_poll(int cursor_on) {
             case SCAN_DEL:
                 if (g_ext) { line_del_at_cursor(); refresh_input(cursor_on); }
                 break;
+            case SCAN_UP:
+                if (g_ext) { hist_prev(); refresh_input(cursor_on); }
+                break;
+            case SCAN_DOWN:
+                if (g_ext) { hist_next(); refresh_input(cursor_on); }
+                break;
             default: {
                 int eff_shift = g_shift ^ g_caps;
                 char c = scan_to_ascii(make, eff_shift);
@@ -726,11 +1033,6 @@ static void kbd_poll(int cursor_on) {
                         }
                     } else if (c >= '1' && c <= '8') {
                         ime_pick((size_t)(c - '1'));
-                        refresh_input(cursor_on);
-                        ensure_cand_room();
-                        draw_candidates();
-                    } else if (c == ' ') {
-                        ime_pick(0);
                         refresh_input(cursor_on);
                         ensure_cand_room();
                         draw_candidates();
@@ -769,17 +1071,23 @@ void kmain(void) {
     g_ime_on = 0;
     ime_reset();
     g_cur_row = 2;
+    g_hist_n = 0;
+    g_hist_pos = -1;
 
     if (tsc_frequency_request.response) {
         g_tsc_freq = tsc_frequency_request.response->frequency;
+    }
+    if (g_tsc_freq) g_boot_tsc = rdtsc();
+    if (firmware_type_request.response) {
+        g_fw_type = firmware_type_request.response->firmware_type;
     }
 
     __asm__ volatile ("sti");
     kbd_flush();
 
     /* welcome banner on row 0, Chinese sample on row 1, prompt on row 2 */
-    draw_line_at("HMOS 命令行：输入文字后回车，按 Tab 切换中文。",
-                 xstrlen("HMOS 命令行：输入文字后回车，按 Tab 切换中文。"),
+    draw_line_at("HMOS 命令行：输入文字后回车，按 Tab 切换中文，输入 帮助 查看命令。",
+                 xstrlen("HMOS 命令行：输入文字后回车，按 Tab 切换中文，输入 帮助 查看命令。"),
                  0, 0x0088CCFFu, 0);
     draw_line_at("你好，中文操作系统",
                  xstrlen("你好，中文操作系统"),
